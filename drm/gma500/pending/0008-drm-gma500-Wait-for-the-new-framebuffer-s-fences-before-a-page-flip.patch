@@ -1,0 +1,43 @@
+From: k8ie <k8ie@mcld.eu>
+Subject: [PATCH] drm/gma500: Wait for the new framebuffer's fences before a page flip
+
+gma500 flips through its legacy page_flip, which never looked at the
+framebuffer's reservation. A buffer another device renders into (powervr_sgx
+puts its job's fence on the dma-buf) was scanned out before the render
+finished, so the tiles not done yet showed up dark on heavy frames.
+
+Wait for the writers' fences, up to 100 ms, as
+drm_gem_plane_helper_prepare_fb() would for an atomic commit.
+---
+--- a/drivers/gpu/drm/gma500/gma_display.c
++++ b/drivers/gpu/drm/gma500/gma_display.c
+@@ -8,6 +8,7 @@
+  */
+ 
+ #include <linux/delay.h>
++#include <linux/dma-resv.h>
+ #include <linux/highmem.h>
+ #include <linux/iopoll.h>
+ 
+@@ -559,6 +560,21 @@
+ 	if (!crtc_funcs->mode_set_base)
+ 		return -EINVAL;
+ 
++	/*
++	 * Another device may still be rendering into the new framebuffer (its
++	 * job's fence is on the dma-buf, as drm_gem_plane_helper_prepare_fb()
++	 * would pick it up). Flipping before that scans out an unfinished frame.
++	 */
++	if (fb->obj[0]) {
++		long timeout = dma_resv_wait_timeout(fb->obj[0]->resv, DMA_RESV_USAGE_WRITE,
++						     true, msecs_to_jiffies(100));
++
++		if (timeout < 0)
++			return timeout;
++		if (!timeout)
++			drm_warn_once(dev, "page flip: the framebuffer is still being rendered after 100 ms\n");
++	}
++
+ 	/* Using mode_set_base requires the new fb to be set already. */
+ 	crtc->primary->fb = fb;
+ 

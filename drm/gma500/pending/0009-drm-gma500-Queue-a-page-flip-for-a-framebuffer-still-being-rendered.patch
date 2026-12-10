@@ -1,0 +1,301 @@
+From: k8ie <k8ie@mcld.eu>
+Subject: [PATCH] drm/gma500: Queue a page flip for a framebuffer still being rendered
+
+The flip waited for the GPU inside the page_flip call, so the caller could
+not prepare its next frame while the GPU rendered this one. For a
+framebuffer whose fences have not signaled yet, queue the flip instead: a
+work item waits for them (up to 100 ms), then programs the flip, and the
+event goes out at the next vblank as before. A second flip before the
+first has been programmed is -EBUSY. A mode set, a disable or destroying
+the CRTC takes a queued flip back first.
+
+Cedarview (gma_pipe_set_base) only. The module parameter defer_flips=0
+(gma500_gfx.defer_flips=0 on the kernel command line) blocks in the call
+again.
+---
+diff -ruN a/drivers/gpu/drm/gma500/gma_display.c b/drivers/gpu/drm/gma500/gma_display.c
+--- a/drivers/gpu/drm/gma500/gma_display.c
++++ b/drivers/gpu/drm/gma500/gma_display.c
+@@ -11,6 +11,9 @@
+ #include <linux/dma-resv.h>
+ #include <linux/highmem.h>
+ #include <linux/iopoll.h>
++#include <linux/module.h>
++#include <linux/mutex.h>
++#include <linux/workqueue.h>
+ 
+ #include <drm/drm_crtc.h>
+ #include <drm/drm_crtc_helper.h>
+@@ -27,6 +30,8 @@
+ #include "psb_intel_drv.h"
+ #include "psb_intel_reg.h"
+ 
++static void gma_flip_abort(struct gma_crtc *gma_crtc);
++
+ /*
+  * Returns whether any output on the specified pipe is of the specified type
+  */
+@@ -58,13 +63,12 @@
+ 	mdelay(20);
+ }
+ 
+-int gma_pipe_set_base(struct drm_crtc *crtc, int x, int y,
+-		      struct drm_framebuffer *old_fb)
++static int gma_pipe_set_base_fb(struct drm_crtc *crtc, struct drm_framebuffer *fb,
++				int x, int y, struct drm_framebuffer *old_fb)
+ {
+ 	struct drm_device *dev = crtc->dev;
+ 	struct drm_psb_private *dev_priv = to_drm_psb_private(dev);
+ 	struct gma_crtc *gma_crtc = to_gma_crtc(crtc);
+-	struct drm_framebuffer *fb = crtc->primary->fb;
+ 	struct psb_gem_object *pobj;
+ 	int pipe = gma_crtc->pipe;
+ 	const struct psb_offset *map = &dev_priv->regmap[pipe];
+@@ -143,6 +147,12 @@
+ 	return ret;
+ }
+ 
++int gma_pipe_set_base(struct drm_crtc *crtc, int x, int y,
++		      struct drm_framebuffer *old_fb)
++{
++	return gma_pipe_set_base_fb(crtc, crtc->primary->fb, x, y, old_fb);
++}
++
+ /* Loads the palette/gamma unit for the CRTC with the prepared values */
+ void gma_crtc_load_lut(struct drm_crtc *crtc)
+ {
+@@ -523,6 +533,7 @@
+ 	struct psb_gem_object *pobj;
+ 	const struct drm_crtc_helper_funcs *crtc_funcs = crtc->helper_private;
+ 
++	gma_flip_abort(to_gma_crtc(crtc));
+ 	crtc_funcs->dpms(crtc, DRM_MODE_DPMS_OFF);
+ 
+ 	if (crtc->primary->fb) {
+@@ -535,6 +546,10 @@
+ {
+ 	struct gma_crtc *gma_crtc = to_gma_crtc(crtc);
+ 
++	gma_flip_abort(gma_crtc);
++	cancel_work_sync(&gma_crtc->flip_work);
++	mutex_destroy(&gma_crtc->flip_lock);
++
+ 	if (gma_crtc->cursor_pobj)
+ 		drm_gem_object_put(&gma_crtc->cursor_pobj->base);
+ 
+@@ -543,6 +558,123 @@
+ 	kfree(gma_crtc);
+ }
+ 
++static bool gma_defer_flips = true;
++module_param_named(defer_flips, gma_defer_flips, bool, 0644);
++MODULE_PARM_DESC(defer_flips,
++		 "Queue a page flip for a framebuffer the GPU is still rendering instead of blocking on it (default: on)");
++
++/* Take the flip back, if it is still waiting for the GPU: the old framebuffer is still displayed. */
++static void gma_flip_abort(struct gma_crtc *gma_crtc)
++{
++	struct drm_crtc *crtc = &gma_crtc->base;
++	struct drm_device *dev = crtc->dev;
++	unsigned long flags;
++
++	mutex_lock(&gma_crtc->flip_lock);
++	if (gma_crtc->flip_pending) {
++		/*
++		 * The core made the new framebuffer the primary plane's and took
++		 * its own reference. Give the plane back its old one, whose
++		 * reference we hold.
++		 */
++		if (crtc->primary->fb == gma_crtc->flip_fb) {
++			crtc->primary->fb = gma_crtc->flip_old_fb;
++			drm_framebuffer_put(gma_crtc->flip_fb);
++		} else {
++			drm_framebuffer_put(gma_crtc->flip_old_fb);
++		}
++		drm_framebuffer_put(gma_crtc->flip_fb);
++
++		spin_lock_irqsave(&dev->event_lock, flags);
++		if (gma_crtc->flip_event)
++			drm_crtc_send_vblank_event(crtc, gma_crtc->flip_event);
++		spin_unlock_irqrestore(&dev->event_lock, flags);
++
++		gma_crtc->flip_event = NULL;
++		gma_crtc->flip_fb = NULL;
++		gma_crtc->flip_old_fb = NULL;
++		gma_crtc->flip_pending = false;
++		gma_crtc->flip_seq++;
++	}
++	mutex_unlock(&gma_crtc->flip_lock);
++}
++
++/* The deferred flip: wait for the GPU, then program it as the page flip would have. */
++static void gma_flip_work(struct work_struct *work)
++{
++	struct gma_crtc *gma_crtc = container_of(work, struct gma_crtc, flip_work);
++	struct drm_crtc *crtc = &gma_crtc->base;
++	struct drm_device *dev = crtc->dev;
++	struct drm_framebuffer *fb, *old_fb;
++	struct drm_pending_vblank_event *event;
++	struct drm_gem_object *obj;
++	unsigned long flags;
++	unsigned int seq;
++	long timeout;
++	int ret;
++
++	mutex_lock(&gma_crtc->flip_lock);
++	if (!gma_crtc->flip_pending) {
++		mutex_unlock(&gma_crtc->flip_lock);
++		return;
++	}
++	seq = gma_crtc->flip_seq;
++	obj = gma_crtc->flip_fb->obj[0];
++	drm_gem_object_get(obj);
++	mutex_unlock(&gma_crtc->flip_lock);
++
++	/* No lock held: an abort meanwhile only clears flip_pending. */
++	timeout = dma_resv_wait_timeout(obj->resv, DMA_RESV_USAGE_WRITE, false,
++					msecs_to_jiffies(100));
++	drm_gem_object_put(obj);
++	if (!timeout)
++		drm_warn_once(dev, "page flip: the framebuffer is still being rendered after 100 ms\n");
++
++	mutex_lock(&gma_crtc->flip_lock);
++	if (!gma_crtc->flip_pending || gma_crtc->flip_seq != seq) {
++		mutex_unlock(&gma_crtc->flip_lock);
++		return;
++	}
++	fb = gma_crtc->flip_fb;
++	old_fb = gma_crtc->flip_old_fb;
++	event = gma_crtc->flip_event;
++
++	if (event) {
++		spin_lock_irqsave(&dev->event_lock, flags);
++		WARN_ON(drm_crtc_vblank_get(crtc) != 0);
++		gma_crtc->page_flip_event = event;
++		spin_unlock_irqrestore(&dev->event_lock, flags);
++	}
++
++	ret = gma_pipe_set_base_fb(crtc, fb, crtc->x, crtc->y, old_fb);
++	if (ret) {
++		drm_err(dev, "deferred page flip failed: %d\n", ret);
++		if (event) {
++			spin_lock_irqsave(&dev->event_lock, flags);
++			if (gma_crtc->page_flip_event) {
++				gma_crtc->page_flip_event = NULL;
++				drm_crtc_vblank_put(crtc);
++				drm_crtc_send_vblank_event(crtc, event);
++			}
++			spin_unlock_irqrestore(&dev->event_lock, flags);
++		}
++	}
++
++	drm_framebuffer_put(fb);
++	drm_framebuffer_put(old_fb);
++	gma_crtc->flip_event = NULL;
++	gma_crtc->flip_fb = NULL;
++	gma_crtc->flip_old_fb = NULL;
++	gma_crtc->flip_pending = false;
++	mutex_unlock(&gma_crtc->flip_lock);
++}
++
++void gma_crtc_flip_init(struct gma_crtc *gma_crtc)
++{
++	mutex_init(&gma_crtc->flip_lock);
++	INIT_WORK(&gma_crtc->flip_work, gma_flip_work);
++}
++
+ int gma_crtc_page_flip(struct drm_crtc *crtc,
+ 		       struct drm_framebuffer *fb,
+ 		       struct drm_pending_vblank_event *event,
+@@ -565,6 +697,29 @@
+ 	 * job's fence is on the dma-buf, as drm_gem_plane_helper_prepare_fb()
+ 	 * would pick it up). Flipping before that scans out an unfinished frame.
+ 	 */
++	if (fb->obj[0] && gma_defer_flips && crtc_funcs->mode_set_base == gma_pipe_set_base &&
++	    !dma_resv_test_signaled(fb->obj[0]->resv, DMA_RESV_USAGE_WRITE)) {
++		/*
++		 * Still rendering: don't hold the caller up. The work flips when
++		 * the GPU is done. The caller waits for the event, as for any flip,
++		 * and a second flip before it is -EBUSY.
++		 */
++		mutex_lock(&gma_crtc->flip_lock);
++		if (gma_crtc->flip_pending) {
++			mutex_unlock(&gma_crtc->flip_lock);
++			return -EBUSY;
++		}
++		drm_framebuffer_get(fb);
++		drm_framebuffer_get(current_fb);
++		gma_crtc->flip_fb = fb;
++		gma_crtc->flip_old_fb = current_fb;
++		gma_crtc->flip_event = event;
++		gma_crtc->flip_pending = true;
++		mutex_unlock(&gma_crtc->flip_lock);
++		queue_work(system_dfl_wq, &gma_crtc->flip_work);
++		return 0;
++	}
++
+ 	if (fb->obj[0]) {
+ 		long timeout = dma_resv_wait_timeout(fb->obj[0]->resv, DMA_RESV_USAGE_WRITE,
+ 						     true, msecs_to_jiffies(100));
+@@ -607,11 +762,18 @@
+ 	return ret;
+ }
+ 
++/* A flip still waiting for the GPU belongs to the configuration being replaced. */
++static int gma_crtc_set_config(struct drm_mode_set *set, struct drm_modeset_acquire_ctx *ctx)
++{
++	gma_flip_abort(to_gma_crtc(set->crtc));
++	return drm_crtc_helper_set_config(set, ctx);
++}
++
+ const struct drm_crtc_funcs gma_crtc_funcs = {
+ 	.cursor_set = gma_crtc_cursor_set,
+ 	.cursor_move = gma_crtc_cursor_move,
+ 	.gamma_set = gma_crtc_gamma_set,
+-	.set_config = drm_crtc_helper_set_config,
++	.set_config = gma_crtc_set_config,
+ 	.destroy = gma_crtc_destroy,
+ 	.page_flip = gma_crtc_page_flip,
+ 	.enable_vblank = gma_crtc_enable_vblank,
+diff -ruN a/drivers/gpu/drm/gma500/gma_display.h b/drivers/gpu/drm/gma500/gma_display.h
+--- a/drivers/gpu/drm/gma500/gma_display.h
++++ b/drivers/gpu/drm/gma500/gma_display.h
+@@ -56,6 +56,8 @@
+ /* Common pipe related functions */
+ extern bool gma_pipe_has_type(struct drm_crtc *crtc, int type);
+ extern void gma_wait_for_vblank(struct drm_device *dev);
++struct gma_crtc;
++void gma_crtc_flip_init(struct gma_crtc *gma_crtc);
+ extern int gma_pipe_set_base(struct drm_crtc *crtc, int x, int y,
+ 			     struct drm_framebuffer *old_fb);
+ extern void gma_crtc_load_lut(struct drm_crtc *crtc);
+diff -ruN a/drivers/gpu/drm/gma500/psb_intel_display.c b/drivers/gpu/drm/gma500/psb_intel_display.c
+--- a/drivers/gpu/drm/gma500/psb_intel_display.c
++++ b/drivers/gpu/drm/gma500/psb_intel_display.c
+@@ -494,6 +494,7 @@
+ 		return;
+ 	}
+ 
++	gma_crtc_flip_init(gma_crtc);
+ 	drm_crtc_init(dev, &gma_crtc->base, &gma_crtc_funcs);
+ 
+ 	/* Set the CRTC clock functions from chip specific data */
+diff -ruN a/drivers/gpu/drm/gma500/psb_intel_drv.h b/drivers/gpu/drm/gma500/psb_intel_drv.h
+--- a/drivers/gpu/drm/gma500/psb_intel_drv.h
++++ b/drivers/gpu/drm/gma500/psb_intel_drv.h
+@@ -164,6 +164,15 @@
+ 	const struct gma_clock_funcs *clock_funcs;
+ 
+ 	struct drm_pending_vblank_event *page_flip_event;
++
++	/* A page flip waiting for the GPU to finish the new framebuffer (gma_crtc_page_flip) */
++	struct mutex flip_lock;
++	struct work_struct flip_work;
++	bool flip_pending;
++	unsigned int flip_seq;
++	struct drm_framebuffer *flip_fb;
++	struct drm_framebuffer *flip_old_fb;
++	struct drm_pending_vblank_event *flip_event;
+ };
+ 
+ #define to_gma_crtc(x)	\

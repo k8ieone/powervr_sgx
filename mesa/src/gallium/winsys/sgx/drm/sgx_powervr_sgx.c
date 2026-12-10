@@ -38,6 +38,7 @@
 #include <string.h>
 #include <unistd.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 
 #include <xf86drm.h>
 
@@ -153,6 +154,7 @@ struct psgx_bo {
    bool shared;   /* imported or exported: synced through its dma-buf */
    bool seen;     /* its handle went outside the winsys: never cached */
    int dmabuf_fd; /* shared: the dma-buf, for its fences; else -1 */
+   ino_t ino;     /* an import: the dma-buf's inode, which names it */
    unsigned refs; /* imports of the same dma-buf */
    void *map;
    uint64_t write_point; /* the last job that writes it */
@@ -712,6 +714,28 @@ psgx_bo_free(struct sgxws_dev *d, struct sgxws_bo *bo)
    simple_mtx_unlock(&dd->lock);
 }
 
+/* A buffer with a dma-buf (an import, or one of ours exported) is in dd->imports, so that importing its dma-buf
+ * again, as Xwayland does with the pixmaps it exports, finds this buffer and not a second owner of the same GEM
+ * handle, whose release would close it under the first.  With the lock held. */
+static void
+imports_add(struct psgx_dev *dd, struct psgx_bo *impl)
+{
+   for (unsigned i = 0; i < dd->n_imports; i++)
+      if (dd->imports[i] == impl)
+         return;
+   if (dd->n_imports == dd->max_imports) {
+      unsigned max = dd->max_imports ? 2 * dd->max_imports : 16;
+      struct psgx_bo **p = realloc(dd->imports, max * sizeof(*p));
+
+      if (p) {
+         dd->imports = p;
+         dd->max_imports = max;
+      }
+   }
+   if (dd->n_imports < dd->max_imports)
+      dd->imports[dd->n_imports++] = impl;
+}
+
 static int
 psgx_bo_import(struct sgxws_dev *d, struct sgxws_bo *bo, int fd, uint32_t size)
 {
@@ -719,17 +743,47 @@ psgx_bo_import(struct sgxws_dev *d, struct sgxws_bo *bo, int fd, uint32_t size)
    struct psgx_bo *impl;
    uint32_t handle;
    off_t bytes = lseek(fd, 0, SEEK_END);
+   struct stat st;
    uint64_t va;
    int e;
 
+   if (fstat(fd, &st))
+      return -errno;
    if (bytes <= 0 || (uint64_t)size > (uint64_t)bytes || bytes > 0x40000000)
       return -EINVAL;
    if (drmPrimeFDToHandle(dd->fd, fd, &handle))
       return -errno;
 
    simple_mtx_lock(&dd->lock);
+   /*
+    * The handle of a buffer freed a moment ago is a zombie until the GPU is
+    * done with it, and is closed then: GEM handles are not counted per
+    * import, so that close would take this import's handle with it (and the
+    * number would go to the next buffer). Let the zombies go first, then
+    * import again for a handle of its own.
+    */
+   for (unsigned i = 0; i < dd->n_zombies; i++) {
+      if (dd->zombies[i].handle == handle) {
+         reap(dd, true);
+         if (drmPrimeFDToHandle(dd->fd, fd, &handle)) {
+            e = -errno;
+            simple_mtx_unlock(&dd->lock);
+            return e;
+         }
+         break;
+      }
+   }
    /* the same dma-buf again: the same GEM handle, so the same buffer */
    for (unsigned i = 0; i < dd->n_imports; i++) {
+      /* By the dma-buf, not by the handle alone: a handle number is reused
+       * once its buffer is gone, and an entry for the old one (another
+       * size, other memory) must not stand in for the new one. */
+      if (dd->imports[i]->handle == handle && dd->imports[i]->ino != st.st_ino) {
+         mesa_loge("sgx: import of dma-buf %lu: handle %u is held by dma-buf %lu (%u bytes), not shared",
+                   (unsigned long)st.st_ino, handle,
+                   (unsigned long)dd->imports[i]->ino, dd->imports[i]->base.size);
+         continue;
+      }
       if (dd->imports[i]->handle == handle) {
          impl = dd->imports[i];
          impl->refs++;
@@ -759,6 +813,7 @@ psgx_bo_import(struct sgxws_dev *d, struct sgxws_bo *bo, int fd, uint32_t size)
    impl->refs = 1;
    impl->base.cpu_dirty = true; /* the CPU's lines before it was ours */
    impl->dmabuf_fd = fcntl(fd, F_DUPFD_CLOEXEC, 3);
+   impl->ino = st.st_ino;
    impl->map = mmap(NULL, bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
    if (impl->map == MAP_FAILED) {
       e = -errno;
@@ -785,17 +840,7 @@ psgx_bo_import(struct sgxws_dev *d, struct sgxws_bo *bo, int fd, uint32_t size)
    }
    impl->va = (uint32_t)va;
    simple_mtx_lock(&dd->lock);
-   if (dd->n_imports == dd->max_imports) {
-      unsigned max = dd->max_imports ? 2 * dd->max_imports : 16;
-      struct psgx_bo **p = realloc(dd->imports, max * sizeof(*p));
-
-      if (p) {
-         dd->imports = p;
-         dd->max_imports = max;
-      }
-   }
-   if (dd->n_imports < dd->max_imports)
-      dd->imports[dd->n_imports++] = impl;
+   imports_add(dd, impl);
    simple_mtx_unlock(&dd->lock);
    bo->impl = &impl->base;
    bo->va = impl->va;
@@ -826,9 +871,16 @@ psgx_bo_export(struct sgxws_dev *d, const struct sgxws_bo *bo, int *fd)
                           fd))
       return -errno;
    simple_mtx_lock(&ddev(d)->lock);
-   if (impl->dmabuf_fd < 0)
+   if (impl->dmabuf_fd < 0) {
+      struct stat st;
+
       impl->dmabuf_fd = fcntl(*fd, F_DUPFD_CLOEXEC, 3);
+      if (!fstat(*fd, &st))
+         impl->ino = st.st_ino;
+   }
    impl->shared = impl->dmabuf_fd >= 0;
+   if (impl->shared)
+      imports_add(ddev(d), impl);
    simple_mtx_unlock(&ddev(d)->lock);
    return impl->shared ? 0 : -errno;
 }
